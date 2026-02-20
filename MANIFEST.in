@@ -1,0 +1,6 @@
+include CMakeLists.txt
+include LICENSE
+include README.md
+recursive-include vendor/teide/src *.c *.h
+recursive-include vendor/teide/include *.h
+recursive-include teide *.py

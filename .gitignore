@@ -1,0 +1,9 @@
+build/
+build_*/
+dist/
+vendor/
+__pycache__/
+*.pyc
+*.egg-info/
+.DS_Store
+*.swp
