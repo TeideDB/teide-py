@@ -776,3 +776,15 @@ class Context:
     def mem_stats(self):
         """Return memory statistics (placeholder)."""
         return {"note": "mem_stats requires td_mem_stats binding"}
+
+    def kdb(self, host_port):
+        """Connect to a kdb+ server, return KDBAdapter.
+
+        Args:
+            host_port: "host:port" string (e.g., "localhost:5001").
+
+        Returns:
+            KDBAdapter instance, ready for sync/asyn/subscribe.
+        """
+        from teide.io.kdb import KDBAdapter
+        return KDBAdapter(self._lib, host_port)
