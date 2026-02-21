@@ -76,3 +76,49 @@ class TestVecAsMemoryview:
         mv = vec_as_memoryview(addr, TD_F64)
         vals = struct.unpack(f'{3}d', bytes(mv))
         assert vals == (1.5, 2.5, 3.5)
+
+
+# --- Write path tests (require libteide) ---
+
+from tests.conftest import requires_lib
+
+
+@requires_lib
+class TestVecFromBuffer:
+    def test_i64_roundtrip(self):
+        from teide import TeideLib, TD_I64
+        from teide._vectors import vec_from_buffer, vec_length, vec_as_memoryview
+        lib = TeideLib()
+        lib.sym_init()
+        lib.arena_init()
+        try:
+            data = struct.pack('3q', 10, 20, 30)
+            ptr = vec_from_buffer(lib, data, TD_I64, 3)
+            assert vec_length(ptr) == 3
+            mv = vec_as_memoryview(ptr, TD_I64)
+            assert struct.unpack('3q', bytes(mv)) == (10, 20, 30)
+        finally:
+            lib.pool_destroy()
+            lib.sym_destroy()
+            lib.arena_destroy_all()
+
+
+@requires_lib
+class TestTableFromColumns:
+    def test_build_table(self):
+        from teide import TeideLib, TD_I64, TD_F64
+        from teide._vectors import vec_from_buffer, table_from_columns
+        lib = TeideLib()
+        lib.sym_init()
+        lib.arena_init()
+        try:
+            col_a = vec_from_buffer(lib, struct.pack('3q', 1, 2, 3), TD_I64, 3)
+            col_b = vec_from_buffer(lib, struct.pack('3d', 1.0, 2.0, 3.0), TD_F64, 3)
+            tbl = table_from_columns(lib, [("a", col_a), ("b", col_b)])
+            assert tbl is not None
+            assert lib.table_ncols(tbl) == 2
+            assert lib.table_nrows(tbl) == 3
+        finally:
+            lib.pool_destroy()
+            lib.sym_destroy()
+            lib.arena_destroy_all()

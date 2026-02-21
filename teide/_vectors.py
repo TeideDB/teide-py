@@ -68,3 +68,53 @@ def vec_as_memoryview(ptr, dtype):
     nbytes = n * esz
     arr = (ctypes.c_byte * nbytes).from_address(data_addr)
     return memoryview(arr)
+
+
+def vec_from_buffer(lib, buf, dtype, n):
+    """Allocate a td_t* vector and copy data from a bytes/memoryview buffer.
+
+    Args:
+        lib: TeideLib instance (needed for td_vec_from_raw).
+        buf: bytes or memoryview with raw element data.
+        dtype: Teide type constant (TD_I64, TD_F64, etc.).
+        n: Number of elements.
+
+    Returns:
+        c_void_p pointing to newly allocated td_t* vector.
+    """
+    esz = _ELEM_SIZES[dtype]
+    src = (ctypes.c_byte * (n * esz)).from_buffer_copy(buf)
+    return lib._lib.td_vec_from_raw(dtype, src, n)
+
+
+def vec_from_ptr(lib, addr, dtype, n):
+    """Allocate a td_t* vector and copy data from a raw memory address.
+
+    Args:
+        lib: TeideLib instance.
+        addr: Integer memory address of source data.
+        dtype: Teide type constant.
+        n: Number of elements.
+
+    Returns:
+        c_void_p pointing to newly allocated td_t* vector.
+    """
+    return lib._lib.td_vec_from_raw(dtype, ctypes.c_void_p(addr), n)
+
+
+def table_from_columns(lib, columns):
+    """Build a td_t* table from named column vectors.
+
+    Args:
+        lib: TeideLib instance.
+        columns: list of (name_str, c_void_p) tuples.
+
+    Returns:
+        c_void_p pointing to the td_t* table.
+    """
+    ncols = len(columns)
+    tbl = lib.table_new(ncols)
+    for name, col_ptr in columns:
+        name_id = lib.sym_intern(name)
+        tbl = lib.table_add_col(tbl, name_id, col_ptr)
+    return tbl
