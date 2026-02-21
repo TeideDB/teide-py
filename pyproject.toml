@@ -21,6 +21,13 @@ classifiers = [
     "Topic :: Scientific/Engineering",
 ]
 
+[project.optional-dependencies]
+numpy = ["numpy>=1.20"]
+parquet = ["pyarrow>=10.0"]
+kdb = []
+all = ["teide[numpy]", "teide[parquet]"]
+dev = ["pytest>=7.0"]
+
 [project.urls]
 Homepage = "https://github.com/TeideDB/teide-py"
 Issues = "https://github.com/TeideDB/teide-py/issues"
