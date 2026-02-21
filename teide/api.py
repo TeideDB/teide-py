@@ -40,6 +40,7 @@ Usage:
 import ctypes
 from teide import TeideLib, TD_I64, TD_F64, TD_I32, TD_BOOL, TD_SYM, TD_TABLE
 from teide import OP_SUM, OP_AVG, OP_MIN, OP_MAX, OP_COUNT, OP_FIRST, OP_LAST
+from teide import _vectors
 
 # Opcode constants not in __init__
 OP_PROD = 51
@@ -166,32 +167,19 @@ class Series:
         self.dtype = dtype
 
     def __len__(self):
-        # Validate this is a vector (type > 0), not an atom
-        type_byte = ctypes.cast(self._ptr, ctypes.POINTER(ctypes.c_int8))[18]
-        if type_byte <= 0:
-            return 0
-        # Read len from td_t header (offset 24, int64)
-        ptr_val = ctypes.cast(self._ptr, ctypes.POINTER(ctypes.c_int64))
-        return ptr_val[3]  # offset 24 bytes = 3 int64s
+        return _vectors.vec_length(self._ptr)
 
     def _attrs(self):
         """Read the attrs byte from the td_t header (offset 19)."""
-        return ctypes.cast(self._ptr, ctypes.POINTER(ctypes.c_uint8))[19]
+        return _vectors._read_attrs(self._ptr)
 
     def _elem_size(self):
         """Get element size for this column's type."""
-        if self.dtype == TD_SYM:
-            return _sym_elem_size(self._attrs())
-        return {TD_F64: 8, TD_I64: 8, TD_I32: 4, TD_BOOL: 1}.get(self.dtype, 1)
+        return _vectors._elem_size(self.dtype, self._attrs())
 
     def _data_ptr(self):
         """Get actual data pointer, resolving slices to parent data."""
-        attrs = self._attrs()
-        if attrs & 0x10:  # TD_ATTR_SLICE
-            parent = ctypes.cast(self._ptr, ctypes.POINTER(ctypes.c_void_p))[0]
-            offset = ctypes.cast(self._ptr, ctypes.POINTER(ctypes.c_int64))[1]
-            return parent + 32 + offset * self._elem_size()
-        return self._ptr + 32
+        return _vectors.vec_data_ptr(self._ptr, self.dtype)
 
     def _get_val(self, i):
         """Get a single element by index. Avoids full materialization."""
