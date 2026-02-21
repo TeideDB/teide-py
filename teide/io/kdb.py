@@ -23,6 +23,7 @@ IPC wire format:
     Table (type 98): flip byte (0x01) + dict (col_names -> col_vectors)
 """
 
+import getpass
 import socket
 import struct
 import threading
@@ -113,10 +114,7 @@ def deserialize(buf):
     Returns:
         Python object: int, float, bool, str, list, or dict (for tables).
     """
-    if isinstance(buf, memoryview):
-        data = bytes(buf)
-    else:
-        data = bytes(buf)
+    data = bytes(buf)
 
     # Skip 8-byte header
     _, obj = _read_object(data, 8)
@@ -148,19 +146,21 @@ def _read_object(data, offset):
 
 def _read_atom(data, offset, abs_type):
     """Read an atom value. abs_type is the positive type code."""
-    fmt_char, size = _ATOM_FMT[abs_type]
-
+    if abs_type == KS:
+        # Symbol atom: null-terminated UTF-8 string
+        end = data.index(0, offset)
+        return end + 1, data[offset:end].decode('utf-8')
     if abs_type == KC:
         # char atom: single byte -> string
-        val = chr(data[offset])
-        return offset + 1, val
-    elif abs_type == KB:
-        # boolean atom
+        return offset + 1, chr(data[offset])
+    if abs_type not in _ATOM_FMT:
+        raise ValueError(f"Unsupported kdb+ atom type: -{abs_type}")
+    fmt_char, size = _ATOM_FMT[abs_type]
+    if abs_type == KB:
         val = struct.unpack_from('<B', data, offset)[0]
         return offset + 1, bool(val)
-    else:
-        val = struct.unpack_from(f'<{fmt_char}', data, offset)[0]
-        return offset + size, val
+    val = struct.unpack_from(f'<{fmt_char}', data, offset)[0]
+    return offset + size, val
 
 
 def _read_vector(data, offset, vec_type):
@@ -283,8 +283,13 @@ class KDBAdapter(StreamAdapter):
         self._host = host
         self._port = int(port_str)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._sock.connect((self._host, self._port))
-        self._handshake()
+        try:
+            self._sock.connect((self._host, self._port))
+            self._handshake()
+        except Exception:
+            self._sock.close()
+            raise
+        self._sock_lock = threading.Lock()
         self._sub_thread = None
         self._sub_running = False
 
@@ -293,7 +298,6 @@ class KDBAdapter(StreamAdapter):
 
         Sends "username\\x03\\x00" and reads a single-byte response.
         """
-        import getpass
         user = getpass.getuser()
         self._sock.sendall(f"{user}\x03\x00".encode('utf-8'))
         resp = self._sock.recv(1)
@@ -338,8 +342,9 @@ class KDBAdapter(StreamAdapter):
             Deserialized Python object.
         """
         msg = serialize(expr, msg_type=1)
-        self._sock.sendall(msg)
-        response = self._recv_message()
+        with self._sock_lock:
+            self._sock.sendall(msg)
+            response = self._recv_message()
         return deserialize(memoryview(response))
 
     def asyn(self, expr):
@@ -349,7 +354,8 @@ class KDBAdapter(StreamAdapter):
             expr: q expression string.
         """
         msg = serialize(expr, msg_type=0)
-        self._sock.sendall(msg)
+        with self._sock_lock:
+            self._sock.sendall(msg)
 
     def read(self, source, **opts):
         """Read data from a kdb+ source expression.
@@ -381,7 +387,8 @@ class KDBAdapter(StreamAdapter):
         """Background loop reading async messages from kdb+."""
         while self._sub_running:
             try:
-                msg = self._recv_message()
+                with self._sock_lock:
+                    msg = self._recv_message()
                 result = deserialize(memoryview(msg))
                 callback(result)
             except (ConnectionError, OSError):
@@ -392,6 +399,13 @@ class KDBAdapter(StreamAdapter):
         self._sub_running = False
         if self._sub_thread is not None:
             self._sub_thread.join(timeout=2.0)
+            if self._sub_thread.is_alive():
+                # Thread stuck in recv — shut down socket read side to unblock
+                try:
+                    self._sock.shutdown(socket.SHUT_RD)
+                except OSError:
+                    pass
+                self._sub_thread.join(timeout=1.0)
             self._sub_thread = None
 
     def close(self):

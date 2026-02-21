@@ -31,6 +31,14 @@ class TestDeserializeAtoms:
         result = deserialize(memoryview(msg))
         assert result is True
 
+    def test_symbol_atom(self):
+        from teide.io.kdb import deserialize
+        # kdb+ symbol atom: type=-11, null-terminated string
+        payload = struct.pack('<b', -11) + b"hello\x00"
+        msg = _ipc_header(2, 8 + len(payload)) + payload
+        result = deserialize(memoryview(msg))
+        assert result == "hello"
+
 
 class TestDeserializeVectors:
     def test_long_vector(self):
