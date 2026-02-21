@@ -1,0 +1,403 @@
+"""kdb+ IPC protocol adapter -- serialize/deserialize and KDBAdapter.
+
+Implements the kdb+ IPC binary wire protocol for communication with
+kdb+/q processes. Provides pure-Python serialization and deserialization
+of kdb+ types plus a KDBAdapter class for sync/async queries and
+pub-sub streaming.
+
+IPC wire format:
+  Header (8 bytes):
+    byte 0: endianness (1 = little-endian)
+    byte 1: message type (0 = async, 1 = sync, 2 = response)
+    byte 2: compressed flag
+    byte 3: unused
+    bytes 4-7: total message length (uint32, LE)
+
+  Payload types:
+    Atom (negative type byte): 1-byte type, then value bytes
+    Vector (positive type byte): 1-byte type, 1-byte attrs, 4-byte length, data
+    Symbol vector (type 11): null-terminated UTF-8 strings
+    Char vector (type 10): raw bytes decoded as string
+    General list (type 0): nested serialized objects
+    Dict (type 99): keys object + values object
+    Table (type 98): flip byte (0x01) + dict (col_names -> col_vectors)
+"""
+
+import socket
+import struct
+import threading
+
+from teide.io._base import StreamAdapter
+
+# ---------------------------------------------------------------------------
+# kdb+ type codes
+# ---------------------------------------------------------------------------
+# Atoms use negative codes; vectors use positive codes.
+KB = 1    # boolean
+KG = 4    # byte
+KH = 5    # short
+KI = 6    # int
+KJ = 7    # long
+KE = 8    # real (float32)
+KF = 9    # float (float64)
+KC = 10   # char
+KS = 11   # symbol
+KP = 12   # timestamp
+KD = 14   # date
+
+# Special compound types
+XT = 98   # table (flip)
+XD = 99   # dict
+
+# ---------------------------------------------------------------------------
+# Type mapping: kdb+ type code -> Teide type constant
+# ---------------------------------------------------------------------------
+from teide import TD_BOOL, TD_U8, TD_I16, TD_I32, TD_I64, TD_F64, TD_TIMESTAMP, TD_DATE, TD_SYM, TD_CHAR  # noqa: E402
+
+KDB_TO_TEIDE = {
+    KB:  TD_BOOL,
+    KG:  TD_U8,
+    KH:  TD_I16,
+    KI:  TD_I32,
+    KJ:  TD_I64,
+    KE:  TD_F64,     # promote real -> f64
+    KF:  TD_F64,
+    KC:  TD_CHAR,
+    KS:  TD_SYM,
+    KP:  TD_TIMESTAMP,
+    KD:  TD_DATE,
+}
+
+# ---------------------------------------------------------------------------
+# Struct formats for atom deserialization (by absolute kdb+ type code)
+# ---------------------------------------------------------------------------
+_ATOM_FMT = {
+    KB: ('B', 1),    # boolean: 1 byte unsigned
+    KG: ('B', 1),    # byte
+    KH: ('h', 2),    # short
+    KI: ('i', 4),    # int
+    KJ: ('q', 8),    # long
+    KE: ('f', 4),    # real (float32)
+    KF: ('d', 8),    # float (float64)
+    KC: ('c', 1),    # char (1 byte)
+    KP: ('q', 8),    # timestamp (int64 nanos)
+    KD: ('i', 4),    # date (int32 days since 2000.01.01)
+}
+
+# Struct formats for vector element deserialization
+_VEC_ELEM_FMT = {
+    KB: ('B', 1),
+    KG: ('B', 1),
+    KH: ('h', 2),
+    KI: ('i', 4),
+    KJ: ('q', 8),
+    KE: ('f', 4),
+    KF: ('d', 8),
+    KC: ('c', 1),
+    KP: ('q', 8),
+    KD: ('i', 4),
+}
+
+
+# ---------------------------------------------------------------------------
+# Deserialization
+# ---------------------------------------------------------------------------
+
+def deserialize(buf):
+    """Deserialize a complete kdb+ IPC message.
+
+    Args:
+        buf: bytes-like or memoryview containing the full IPC message
+             (8-byte header + payload).
+
+    Returns:
+        Python object: int, float, bool, str, list, or dict (for tables).
+    """
+    if isinstance(buf, memoryview):
+        data = bytes(buf)
+    else:
+        data = bytes(buf)
+
+    # Skip 8-byte header
+    _, obj = _read_object(data, 8)
+    return obj
+
+
+def _read_object(data, offset):
+    """Read one kdb+ serialized object starting at offset.
+
+    Returns:
+        (new_offset, python_value)
+    """
+    type_byte = struct.unpack_from('<b', data, offset)[0]
+    offset += 1
+
+    if type_byte == XT:  # table
+        return _read_table(data, offset)
+    elif type_byte == XD:  # dict
+        return _read_dict(data, offset)
+    elif type_byte < 0:  # atom
+        return _read_atom(data, offset, -type_byte)
+    elif type_byte == 0:  # general list
+        return _read_general_list(data, offset)
+    elif type_byte > 0:  # typed vector
+        return _read_vector(data, offset, type_byte)
+    else:
+        raise ValueError(f"Unknown kdb+ type byte: {type_byte}")
+
+
+def _read_atom(data, offset, abs_type):
+    """Read an atom value. abs_type is the positive type code."""
+    fmt_char, size = _ATOM_FMT[abs_type]
+
+    if abs_type == KC:
+        # char atom: single byte -> string
+        val = chr(data[offset])
+        return offset + 1, val
+    elif abs_type == KB:
+        # boolean atom
+        val = struct.unpack_from('<B', data, offset)[0]
+        return offset + 1, bool(val)
+    else:
+        val = struct.unpack_from(f'<{fmt_char}', data, offset)[0]
+        return offset + size, val
+
+
+def _read_vector(data, offset, vec_type):
+    """Read a typed vector. vec_type is the positive type code."""
+    # attrs (1 byte) + length (4 bytes)
+    attrs = struct.unpack_from('<B', data, offset)[0]
+    offset += 1
+    n = struct.unpack_from('<I', data, offset)[0]
+    offset += 4
+
+    if vec_type == KS:
+        # Symbol vector: n null-terminated strings
+        return _read_symbol_vector(data, offset, n)
+    elif vec_type == KC:
+        # Char vector: n bytes -> decoded string
+        raw = data[offset:offset + n]
+        return offset + n, raw.decode('utf-8', errors='replace')
+    else:
+        # Numeric vector
+        fmt_char, elem_size = _VEC_ELEM_FMT[vec_type]
+        total_size = n * elem_size
+        fmt = f'<{n}{fmt_char}'
+        values = list(struct.unpack_from(fmt, data, offset))
+        if vec_type == KB:
+            values = [bool(v) for v in values]
+        return offset + total_size, values
+
+
+def _read_symbol_vector(data, offset, n):
+    """Read n null-terminated symbol strings."""
+    symbols = []
+    for _ in range(n):
+        end = data.index(0, offset)
+        sym = data[offset:end].decode('utf-8')
+        symbols.append(sym)
+        offset = end + 1
+    return offset, symbols
+
+
+def _read_general_list(data, offset):
+    """Read a general list (type 0): attrs, length, then n objects."""
+    attrs = struct.unpack_from('<B', data, offset)[0]
+    offset += 1
+    n = struct.unpack_from('<I', data, offset)[0]
+    offset += 4
+
+    items = []
+    for _ in range(n):
+        offset, obj = _read_object(data, offset)
+        items.append(obj)
+    return offset, items
+
+
+def _read_dict(data, offset):
+    """Read a dict (type 99): keys object, values object."""
+    offset, keys = _read_object(data, offset)
+    offset, values = _read_object(data, offset)
+
+    if isinstance(keys, list) and isinstance(values, list) and len(keys) == len(values):
+        return offset, dict(zip(keys, values))
+    return offset, {"keys": keys, "values": values}
+
+
+def _read_table(data, offset):
+    """Read a table (type 98): flip byte, then dict of col_names -> col_vectors."""
+    # Skip flip byte (0x01)
+    offset += 1
+    offset, table_dict = _read_object(data, offset)
+    return offset, table_dict
+
+
+# ---------------------------------------------------------------------------
+# Serialization
+# ---------------------------------------------------------------------------
+
+def serialize(expr, msg_type=1):
+    """Serialize a q expression string as a kdb+ IPC message.
+
+    The expression is encoded as a char vector (type 10) in the payload.
+
+    Args:
+        expr: String containing the q expression.
+        msg_type: 0 for async, 1 for sync, 2 for response.
+
+    Returns:
+        bytes: Complete IPC message (header + payload).
+    """
+    encoded = expr.encode('utf-8')
+    n = len(encoded)
+
+    # Char vector payload: type(1) + attrs(1) + length(4) + data(n)
+    payload = struct.pack('<bBI', KC, 0, n) + encoded
+
+    # Total message length = 8 (header) + len(payload)
+    total_len = 8 + len(payload)
+
+    # Header: endianness(1=LE), msg_type, compressed(0), unused(0), total_len
+    header = struct.pack('<BBBBI', 1, msg_type, 0, 0, total_len)
+
+    return header + payload
+
+
+# ---------------------------------------------------------------------------
+# KDBAdapter
+# ---------------------------------------------------------------------------
+
+class KDBAdapter(StreamAdapter):
+    """Adapter for communicating with a kdb+/q process via IPC.
+
+    Provides sync and async query methods plus pub-sub streaming.
+
+    Args:
+        lib: TeideLib instance (or None for pure-Python mode).
+        host_port: String in "host:port" format.
+    """
+
+    def __init__(self, lib, host_port):
+        super().__init__(lib)
+        host, port_str = host_port.rsplit(':', 1)
+        self._host = host
+        self._port = int(port_str)
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.connect((self._host, self._port))
+        self._handshake()
+        self._sub_thread = None
+        self._sub_running = False
+
+    def _handshake(self):
+        """Perform kdb+ IPC handshake.
+
+        Sends "username\\x03\\x00" and reads a single-byte response.
+        """
+        import getpass
+        user = getpass.getuser()
+        self._sock.sendall(f"{user}\x03\x00".encode('utf-8'))
+        resp = self._sock.recv(1)
+        if not resp:
+            raise ConnectionError("kdb+ handshake failed: no response")
+
+    def _recv_message(self):
+        """Read a complete IPC message from the socket.
+
+        Returns:
+            bytes: Full message including header.
+        """
+        # Read 8-byte header
+        header = self._recv_exact(8)
+        total_len = struct.unpack_from('<I', header, 4)[0]
+        remaining = total_len - 8
+        if remaining > 0:
+            body = self._recv_exact(remaining)
+        else:
+            body = b''
+        return header + body
+
+    def _recv_exact(self, n):
+        """Read exactly n bytes from the socket."""
+        chunks = []
+        received = 0
+        while received < n:
+            chunk = self._sock.recv(n - received)
+            if not chunk:
+                raise ConnectionError("Connection closed while reading")
+            chunks.append(chunk)
+            received += len(chunk)
+        return b''.join(chunks)
+
+    def sync(self, expr):
+        """Send a synchronous query and return the deserialized result.
+
+        Args:
+            expr: q expression string.
+
+        Returns:
+            Deserialized Python object.
+        """
+        msg = serialize(expr, msg_type=1)
+        self._sock.sendall(msg)
+        response = self._recv_message()
+        return deserialize(memoryview(response))
+
+    def asyn(self, expr):
+        """Send an asynchronous (fire-and-forget) query.
+
+        Args:
+            expr: q expression string.
+        """
+        msg = serialize(expr, msg_type=0)
+        self._sock.sendall(msg)
+
+    def read(self, source, **opts):
+        """Read data from a kdb+ source expression.
+
+        Delegates to sync().
+        """
+        return self.sync(source)
+
+    def subscribe(self, callback, **opts):
+        """Start a background thread that reads incoming async messages.
+
+        Each received message is deserialized and passed to callback.
+
+        Args:
+            callback: Callable that receives one argument (the deserialized message).
+        """
+        if self._sub_thread is not None:
+            return
+
+        self._sub_running = True
+        self._sub_thread = threading.Thread(
+            target=self._sub_loop,
+            args=(callback,),
+            daemon=True,
+        )
+        self._sub_thread.start()
+
+    def _sub_loop(self, callback):
+        """Background loop reading async messages from kdb+."""
+        while self._sub_running:
+            try:
+                msg = self._recv_message()
+                result = deserialize(memoryview(msg))
+                callback(result)
+            except (ConnectionError, OSError):
+                break
+
+    def unsubscribe(self):
+        """Stop the background subscription thread."""
+        self._sub_running = False
+        if self._sub_thread is not None:
+            self._sub_thread.join(timeout=2.0)
+            self._sub_thread = None
+
+    def close(self):
+        """Unsubscribe and close the TCP socket."""
+        self.unsubscribe()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
