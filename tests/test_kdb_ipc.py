@@ -417,3 +417,171 @@ class TestSerialize:
         from teide.io.kdb import serialize
         msg = serialize("show 42", msg_type=0)
         assert msg[1] == 0  # async
+
+
+# ---------------------------------------------------------------------------
+# KDBAdapter wiring tests -- verify deserialize_to_teide is used when lib set
+# ---------------------------------------------------------------------------
+
+class TestKDBAdapterWiring:
+    """Tests that KDBAdapter.sync/subscribe/read use deserialize_to_teide when lib is set."""
+
+    def _make_adapter(self, lib):
+        """Create a KDBAdapter with mocked socket (no real connection)."""
+        from unittest.mock import patch, MagicMock
+        from teide.io.kdb import KDBAdapter
+
+        with patch.object(KDBAdapter, '__init__', lambda self, *a, **kw: None):
+            adapter = KDBAdapter.__new__(KDBAdapter)
+        # Manually set required attributes
+        adapter._lib = lib
+        adapter._sock = MagicMock()
+        adapter._sock_lock = __import__('threading').Lock()
+        adapter._sub_thread = None
+        adapter._sub_running = False
+        return adapter
+
+    def test_sync_uses_deserialize_to_teide_when_lib_set(self):
+        """sync() should call deserialize_to_teide when self._lib is not None."""
+        from unittest.mock import patch, MagicMock
+        from teide.io.kdb import KDBAdapter
+
+        lib = MockLib()
+        adapter = self._make_adapter(lib)
+
+        # Build a fake IPC response (long atom = 42)
+        payload = struct.pack('<b', -7) + struct.pack('<q', 42)
+        fake_response = _ipc_header(2, 8 + len(payload)) + payload
+        adapter._recv_message = MagicMock(return_value=fake_response)
+
+        with patch('teide.io.kdb.deserialize_to_teide') as mock_dt:
+            mock_dt.return_value = 42
+            result = adapter.sync("select from trade")
+            mock_dt.assert_called_once()
+            # Verify it was called with a memoryview of the response and lib
+            call_args = mock_dt.call_args
+            assert bytes(call_args[0][0]) == fake_response
+            assert call_args[0][1] is lib
+
+    def test_sync_uses_deserialize_when_lib_is_none(self):
+        """sync() should call deserialize (not deserialize_to_teide) when lib is None."""
+        from unittest.mock import patch, MagicMock
+        from teide.io.kdb import KDBAdapter
+
+        adapter = self._make_adapter(None)
+
+        payload = struct.pack('<b', -7) + struct.pack('<q', 42)
+        fake_response = _ipc_header(2, 8 + len(payload)) + payload
+        adapter._recv_message = MagicMock(return_value=fake_response)
+
+        with patch('teide.io.kdb.deserialize_to_teide') as mock_dt, \
+             patch('teide.io.kdb.deserialize') as mock_d:
+            mock_d.return_value = 42
+            result = adapter.sync("select from trade")
+            mock_dt.assert_not_called()
+            mock_d.assert_called_once()
+
+    def test_sub_loop_uses_deserialize_to_teide_when_lib_set(self):
+        """_sub_loop() should call deserialize_to_teide when self._lib is not None."""
+        from unittest.mock import patch, MagicMock
+        from teide.io.kdb import KDBAdapter
+
+        lib = MockLib()
+        adapter = self._make_adapter(lib)
+
+        payload = struct.pack('<b', -7) + struct.pack('<q', 99)
+        fake_msg = _ipc_header(0, 8 + len(payload)) + payload
+
+        # Make _recv_message return one message, then raise to stop loop
+        call_count = [0]
+        def recv_side_effect():
+            call_count[0] += 1
+            if call_count[0] == 1:
+                return fake_msg
+            raise ConnectionError("done")
+
+        adapter._recv_message = MagicMock(side_effect=recv_side_effect)
+        adapter._sub_running = True
+
+        received = []
+
+        with patch('teide.io.kdb.deserialize_to_teide') as mock_dt:
+            mock_dt.return_value = 99
+            adapter._sub_loop(lambda r: received.append(r))
+            mock_dt.assert_called_once()
+            call_args = mock_dt.call_args
+            assert bytes(call_args[0][0]) == fake_msg
+            assert call_args[0][1] is lib
+
+        assert received == [99]
+
+    def test_sub_loop_uses_deserialize_when_lib_is_none(self):
+        """_sub_loop() should call deserialize when lib is None."""
+        from unittest.mock import patch, MagicMock
+        from teide.io.kdb import KDBAdapter
+
+        adapter = self._make_adapter(None)
+
+        payload = struct.pack('<b', -7) + struct.pack('<q', 99)
+        fake_msg = _ipc_header(0, 8 + len(payload)) + payload
+
+        call_count = [0]
+        def recv_side_effect():
+            call_count[0] += 1
+            if call_count[0] == 1:
+                return fake_msg
+            raise ConnectionError("done")
+
+        adapter._recv_message = MagicMock(side_effect=recv_side_effect)
+        adapter._sub_running = True
+
+        received = []
+
+        with patch('teide.io.kdb.deserialize_to_teide') as mock_dt, \
+             patch('teide.io.kdb.deserialize') as mock_d:
+            mock_d.return_value = 99
+            adapter._sub_loop(lambda r: received.append(r))
+            mock_dt.assert_not_called()
+            mock_d.assert_called_once()
+
+        assert received == [99]
+
+    def test_read_returns_table_when_lib_set_and_result_is_int(self):
+        """read() should wrap integer result in Table when lib is not None."""
+        from unittest.mock import patch, MagicMock
+        from teide.io.kdb import KDBAdapter
+
+        lib = MockLib()
+        adapter = self._make_adapter(lib)
+
+        # Make sync() return an integer (table pointer)
+        adapter.sync = MagicMock(return_value=0xB000)
+
+        with patch('teide.api.Table') as MockTable:
+            MockTable.return_value = "fake_table"
+            result = adapter.read("select from trade")
+            MockTable.assert_called_once_with(lib, 0xB000)
+            assert result == "fake_table"
+
+    def test_read_returns_raw_when_lib_is_none(self):
+        """read() should return raw result when lib is None."""
+        from unittest.mock import MagicMock
+        from teide.io.kdb import KDBAdapter
+
+        adapter = self._make_adapter(None)
+        adapter.sync = MagicMock(return_value={"x": [1, 2, 3]})
+
+        result = adapter.read("select from trade")
+        assert result == {"x": [1, 2, 3]}
+
+    def test_read_returns_raw_when_result_is_not_int(self):
+        """read() should return non-int result as-is even when lib is set."""
+        from unittest.mock import MagicMock
+        from teide.io.kdb import KDBAdapter
+
+        lib = MockLib()
+        adapter = self._make_adapter(lib)
+        adapter.sync = MagicMock(return_value="hello")
+
+        result = adapter.read("select from trade")
+        assert result == "hello"

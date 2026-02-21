@@ -29,7 +29,7 @@ import struct
 import threading
 
 from teide.io._base import StreamAdapter
-from teide._vectors import vec_from_buffer, vec_from_syms
+from teide._vectors import vec_from_buffer, vec_from_syms, table_from_columns
 
 # ---------------------------------------------------------------------------
 # kdb+ type codes
@@ -365,7 +365,7 @@ def deserialize_to_teide(buf, lib):
 
     if type_byte != XT:
         # Not a table -- fall back to pure-Python deserialization
-        return deserialize(buf)
+        return deserialize(data)
 
     # Table structure: type=98, flip=0x01, type=99, sym_vec, col_list
     offset = 8
@@ -389,13 +389,7 @@ def deserialize_to_teide(buf, lib):
     offset, col_ptrs = _read_columns_to_teide(data, offset, lib)
 
     # Build the table
-    ncols = len(col_names)
-    tbl = lib.table_new(ncols)
-    for name, col_ptr in zip(col_names, col_ptrs):
-        name_id = lib.sym_intern(name)
-        tbl = lib.table_add_col(tbl, name_id, col_ptr)
-
-    return tbl
+    return table_from_columns(lib, list(zip(col_names, col_ptrs)))
 
 
 # ---------------------------------------------------------------------------
@@ -505,12 +499,15 @@ class KDBAdapter(StreamAdapter):
             expr: q expression string.
 
         Returns:
-            Deserialized Python object.
+            Deserialized Python object, or td_t* pointer when lib is set
+            and the response is a table.
         """
         msg = serialize(expr, msg_type=1)
         with self._sock_lock:
             self._sock.sendall(msg)
             response = self._recv_message()
+        if self._lib is not None:
+            return deserialize_to_teide(memoryview(response), self._lib)
         return deserialize(memoryview(response))
 
     def asyn(self, expr):
@@ -526,9 +523,14 @@ class KDBAdapter(StreamAdapter):
     def read(self, source, **opts):
         """Read data from a kdb+ source expression.
 
-        Delegates to sync().
+        When lib is set and the result is a table pointer (int), wraps it
+        in a Table object. Otherwise returns the raw deserialized result.
         """
-        return self.sync(source)
+        result = self.sync(source)
+        if self._lib is not None and isinstance(result, int):
+            from teide.api import Table
+            return Table(self._lib, result)
+        return result
 
     def subscribe(self, callback, **opts):
         """Start a background thread that reads incoming async messages.
@@ -555,7 +557,10 @@ class KDBAdapter(StreamAdapter):
             try:
                 with self._sock_lock:
                     msg = self._recv_message()
-                result = deserialize(memoryview(msg))
+                if self._lib is not None:
+                    result = deserialize_to_teide(memoryview(msg), self._lib)
+                else:
+                    result = deserialize(memoryview(msg))
                 callback(result)
             except (ConnectionError, OSError):
                 break
