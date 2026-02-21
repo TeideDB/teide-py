@@ -103,6 +103,25 @@ def vec_from_ptr(lib, addr, dtype, n):
     return lib._lib.td_vec_from_raw(dtype, ctypes.c_void_p(addr), n)
 
 
+def vec_from_syms(lib, symbols):
+    """Build a td_t* symbol vector by interning each string.
+
+    Args:
+        lib: TeideLib instance.
+        symbols: list of str.
+
+    Returns:
+        c_void_p pointing to td_t* symbol vector.
+    """
+    n = len(symbols)
+    ids = []
+    for s in symbols:
+        ids.append(lib.sym_intern(s))
+    # td_sym_intern returns int64; td_vec_from_raw handles width compaction internally
+    arr = (ctypes.c_int64 * n)(*ids)
+    return lib._lib.td_vec_from_raw(TD_SYM, arr, n)
+
+
 def table_from_columns(lib, columns):
     """Build a td_t* table from named column vectors.
 

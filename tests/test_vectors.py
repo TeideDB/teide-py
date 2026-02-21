@@ -83,6 +83,24 @@ class TestVecAsMemoryview:
 from tests.conftest import requires_lib
 
 
+class TestVecFromSyms:
+    def test_vec_from_syms_returns_pointer(self):
+        """vec_from_syms should call sym_intern for each symbol and return a pointer."""
+        from unittest.mock import MagicMock, call
+        from teide._vectors import vec_from_syms, TD_SYM
+        mock_lib = MagicMock()
+        mock_lib.sym_intern.side_effect = [10, 20]
+        mock_lib._lib.td_vec_from_raw.return_value = 0xDEAD
+        result = vec_from_syms(mock_lib, ["abc", "def"])
+        # Verify sym_intern was called with each symbol string
+        mock_lib.sym_intern.assert_has_calls([call("abc"), call("def")])
+        # Verify td_vec_from_raw was called with TD_SYM, the id array, and count
+        args = mock_lib._lib.td_vec_from_raw.call_args
+        assert args[0][0] == TD_SYM
+        assert args[0][2] == 2
+        assert result == 0xDEAD
+
+
 @requires_lib
 class TestVecFromBuffer:
     def test_i64_roundtrip(self):
