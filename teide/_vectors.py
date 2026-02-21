@@ -13,20 +13,21 @@ td_t header layout (32 bytes):
 """
 import ctypes
 
-from teide import TD_I64, TD_F64, TD_I32, TD_BOOL, TD_SYM
+from teide import TD_I64, TD_F64, TD_I32, TD_BOOL, TD_SYM, TD_U8, TD_I16, TD_DATE, TD_TIMESTAMP
 
 TD_ATTR_SLICE = 0x10
 _SYM_W_MASK = 0x03
 
 _ELEM_SIZES = {
-    TD_F64: 8, TD_I64: 8, TD_I32: 4, TD_BOOL: 1,
+    TD_BOOL: 1, TD_U8: 1, TD_I16: 2, TD_I32: 4,
+    TD_I64: 8, TD_F64: 8, TD_DATE: 4, TD_TIMESTAMP: 8,
 }
 
 _CTYPES_MAP = {
-    TD_F64: ctypes.c_double,
-    TD_I64: ctypes.c_int64,
-    TD_I32: ctypes.c_int32,
-    TD_BOOL: ctypes.c_uint8,
+    TD_BOOL: ctypes.c_uint8, TD_U8: ctypes.c_uint8,
+    TD_I16: ctypes.c_int16, TD_I32: ctypes.c_int32,
+    TD_I64: ctypes.c_int64, TD_F64: ctypes.c_double,
+    TD_DATE: ctypes.c_int32, TD_TIMESTAMP: ctypes.c_int64,
 }
 
 
