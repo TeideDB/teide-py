@@ -29,6 +29,7 @@ import struct
 import threading
 
 from teide.io._base import StreamAdapter
+from teide._vectors import vec_from_buffer, vec_from_syms
 
 # ---------------------------------------------------------------------------
 # kdb+ type codes
@@ -68,6 +69,14 @@ KDB_TO_TEIDE = {
     KP:  TD_TIMESTAMP,
     KD:  TD_DATE,
 }
+
+# Element sizes in bytes for kdb+ vector types
+_KDB_ELEM_SIZES = {
+    KB: 1, KG: 1, KH: 2, KI: 4, KJ: 8, KE: 4, KF: 8, KP: 8, KD: 4,
+}
+
+# Types that can be zero-copied directly (same binary layout between kdb+ and Teide)
+_ZERO_COPY_TYPES = {KB, KG, KH, KI, KJ, KF, KP, KD}
 
 # ---------------------------------------------------------------------------
 # Struct formats for atom deserialization (by absolute kdb+ type code)
@@ -230,6 +239,163 @@ def _read_table(data, offset):
     offset += 1
     offset, table_dict = _read_object(data, offset)
     return offset, table_dict
+
+
+# ---------------------------------------------------------------------------
+# Zero-copy deserialization to Teide vectors
+# ---------------------------------------------------------------------------
+
+def _read_symbol_vector_raw(data, offset):
+    """Parse a symbol vector including its own header.
+
+    Reads: type byte (11), attrs byte, 4-byte length, then n
+    null-terminated strings.
+
+    Returns:
+        (new_offset, list_of_str)
+    """
+    t = struct.unpack_from('<b', data, offset)[0]
+    if t != KS:
+        raise ValueError(f"Expected symbol vector (type {KS}), got {t}")
+    offset += 1  # type byte
+    offset += 1  # attrs byte
+    n = struct.unpack_from('<I', data, offset)[0]
+    offset += 4
+    symbols = []
+    for _ in range(n):
+        end = data.index(0, offset)
+        symbols.append(data[offset:end].decode('utf-8'))
+        offset = end + 1
+    return offset, symbols
+
+
+def _read_vector_to_teide(data, offset, lib):
+    """Parse one column vector and build a td_t* vector.
+
+    Dispatches to zero-copy, promote, or intern path based on kdb+ type.
+
+    Returns:
+        (new_offset, c_void_p)
+    """
+    vec_type = struct.unpack_from('<b', data, offset)[0]
+    offset += 1  # type byte
+    offset += 1  # attrs byte
+    n = struct.unpack_from('<I', data, offset)[0]
+    offset += 4
+
+    if vec_type in _ZERO_COPY_TYPES:
+        # Zero-copy path: raw bytes directly usable
+        elem_size = _KDB_ELEM_SIZES[vec_type]
+        nbytes = n * elem_size
+        raw = data[offset:offset + nbytes]
+        teide_type = KDB_TO_TEIDE[vec_type]
+        ptr = vec_from_buffer(lib, raw, teide_type, n)
+        return offset + nbytes, ptr
+
+    elif vec_type == KE:
+        # Promote path: float32 -> float64
+        nbytes_in = n * 4
+        raw_f32 = data[offset:offset + nbytes_in]
+        # Unpack float32 values and re-pack as float64
+        if n > 0:
+            f32_vals = struct.unpack_from(f'<{n}f', raw_f32, 0)
+            promoted = struct.pack(f'<{n}d', *f32_vals)
+        else:
+            promoted = b''
+        ptr = vec_from_buffer(lib, promoted, TD_F64, n)
+        return offset + nbytes_in, ptr
+
+    elif vec_type == KS:
+        # Intern path: symbol strings
+        symbols = []
+        sym_offset = offset
+        for _ in range(n):
+            end = data.index(0, sym_offset)
+            symbols.append(data[sym_offset:end].decode('utf-8'))
+            sym_offset = end + 1
+        ptr = vec_from_syms(lib, symbols)
+        return sym_offset, ptr
+
+    else:
+        raise ValueError(f"Unsupported kdb+ column type for Teide conversion: {vec_type}")
+
+
+def _read_columns_to_teide(data, offset, lib):
+    """Parse a general list of column vectors, dispatch each to _read_vector_to_teide.
+
+    Expects to read: type byte (0), attrs byte, 4-byte count, then n column vectors.
+
+    Returns:
+        (new_offset, list_of_c_void_p)
+    """
+    t = struct.unpack_from('<b', data, offset)[0]
+    if t != 0:
+        raise ValueError(f"Expected general list (type 0), got {t}")
+    offset += 1
+    offset += 1  # attrs
+    ncols = struct.unpack_from('<I', data, offset)[0]
+    offset += 4
+
+    col_ptrs = []
+    for _ in range(ncols):
+        offset, ptr = _read_vector_to_teide(data, offset, lib)
+        col_ptrs.append(ptr)
+    return offset, col_ptrs
+
+
+def deserialize_to_teide(buf, lib):
+    """Deserialize a kdb+ IPC message directly to Teide td_t* structures.
+
+    For table payloads, parses the kdb+ wire format and builds td_t* column
+    vectors via zero-copy (or promotion) paths, then assembles a td_t* table.
+    For non-table payloads, falls back to the pure-Python deserialize().
+
+    Args:
+        buf: bytes-like or memoryview containing the full IPC message.
+        lib: TeideLib instance (must not be None).
+
+    Returns:
+        For tables: integer pointer (c_void_p) to td_t* table.
+        For non-tables: Python object from deserialize().
+    """
+    data = bytes(buf)
+
+    # Check type byte at offset 8 (right after the 8-byte header)
+    type_byte = struct.unpack_from('<b', data, 8)[0]
+
+    if type_byte != XT:
+        # Not a table -- fall back to pure-Python deserialization
+        return deserialize(buf)
+
+    # Table structure: type=98, flip=0x01, type=99, sym_vec, col_list
+    offset = 8
+    offset += 1  # skip type byte (98)
+
+    flip = data[offset]
+    if flip != 0x01:
+        raise ValueError(f"Expected flip byte 0x01, got {flip:#x}")
+    offset += 1
+
+    # Dict (type=99): validate and skip dict type byte
+    dict_type = struct.unpack_from('<b', data, offset)[0]
+    if dict_type != XD:
+        raise ValueError(f"Expected dict type {XD}, got {dict_type}")
+    offset += 1
+
+    # Keys: symbol vector of column names
+    offset, col_names = _read_symbol_vector_raw(data, offset)
+
+    # Values: general list of column vectors
+    offset, col_ptrs = _read_columns_to_teide(data, offset, lib)
+
+    # Build the table
+    ncols = len(col_names)
+    tbl = lib.table_new(ncols)
+    for name, col_ptr in zip(col_names, col_ptrs):
+        name_id = lib.sym_intern(name)
+        tbl = lib.table_add_col(tbl, name_id, col_ptr)
+
+    return tbl
 
 
 # ---------------------------------------------------------------------------
