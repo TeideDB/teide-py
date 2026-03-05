@@ -46,14 +46,17 @@ c_op_p = ctypes.c_void_p    # td_op_t*
 class _td_graph_t(ctypes.Structure):
     """Mirror of the C td_graph_t struct for direct field access."""
     _fields_ = [
-        ('nodes', ctypes.c_void_p),
+        ('nodes', ctypes.c_void_p),       # td_op_t*
         ('node_count', ctypes.c_uint32),
         ('node_cap', ctypes.c_uint32),
-        ('table', ctypes.c_void_p),
-        ('ext_nodes', ctypes.c_void_p),
+        ('table', ctypes.c_void_p),        # td_t*
+        ('tables', ctypes.c_void_p),       # td_t**
+        ('n_tables', ctypes.c_uint16),
+        ('_pad', ctypes.c_uint8 * 6),      # alignment padding
+        ('ext_nodes', ctypes.c_void_p),    # td_op_ext_t**
         ('ext_count', ctypes.c_uint32),
         ('ext_cap', ctypes.c_uint32),
-        ('filter_mask', ctypes.c_void_p),
+        ('selection', ctypes.c_void_p),    # td_t*
     ]
 
 
@@ -436,7 +439,7 @@ class TeideLib:
         """
         self._lib.td_retain(mask)
         gs = _td_graph_t.from_address(g)
-        gs.filter_mask = mask
+        gs.selection = mask
 
     def optimize(self, g, root):
         return self._lib.td_optimize(g, root)
@@ -523,6 +526,8 @@ TD_TIME = 10
 TD_TIMESTAMP = 11
 TD_TABLE = 13
 TD_SYM = 20
+TD_GUID = 12
+TD_SEL = 16
 
 # Opcode constants
 OP_SUM = 50
@@ -533,6 +538,54 @@ OP_COUNT = 54
 OP_AVG = 55
 OP_FIRST = 56
 OP_LAST = 57
+OP_COUNT_DISTINCT = 58
+OP_STDDEV = 59
+OP_STDDEV_POP = 73
+OP_VAR = 74
+OP_VAR_POP = 75
+
+# EXTRACT / DATE_TRUNC field identifiers
+TD_EXTRACT_YEAR = 0
+TD_EXTRACT_MONTH = 1
+TD_EXTRACT_DAY = 2
+TD_EXTRACT_HOUR = 3
+TD_EXTRACT_MINUTE = 4
+TD_EXTRACT_SECOND = 5
+TD_EXTRACT_DOW = 6
+TD_EXTRACT_DOY = 7
+TD_EXTRACT_EPOCH = 8
+
+# Window function kinds
+TD_WIN_ROW_NUMBER = 0
+TD_WIN_RANK = 1
+TD_WIN_DENSE_RANK = 2
+TD_WIN_NTILE = 3
+TD_WIN_SUM = 4
+TD_WIN_AVG = 5
+TD_WIN_MIN = 6
+TD_WIN_MAX = 7
+TD_WIN_COUNT = 8
+TD_WIN_LAG = 9
+TD_WIN_LEAD = 10
+TD_WIN_FIRST_VALUE = 11
+TD_WIN_LAST_VALUE = 12
+TD_WIN_NTH_VALUE = 13
+
+# Frame types
+TD_FRAME_ROWS = 0
+TD_FRAME_RANGE = 1
+
+# Frame bounds
+TD_BOUND_UNBOUNDED_PRECEDING = 0
+TD_BOUND_N_PRECEDING = 1
+TD_BOUND_CURRENT_ROW = 2
+TD_BOUND_N_FOLLOWING = 3
+TD_BOUND_UNBOUNDED_FOLLOWING = 4
+
+# Join types
+TD_JOIN_INNER = 0
+TD_JOIN_LEFT = 1
+TD_JOIN_FULL = 2
 
 # Re-export high-level API so users can do: from teide import Context, col, lit
 from teide.api import Context, col, lit, Expr, Table, Series, Query  # noqa: E402,F401
