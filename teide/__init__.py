@@ -305,6 +305,29 @@ class TeideLib:
                                             ctypes.POINTER(ctypes.c_int8), ctypes.c_int32]
         lib.td_read_csv_opts.restype = c_td_p
 
+        # ===== Error Handling =====
+        lib.td_err_str.argtypes = [ctypes.c_int32]
+        lib.td_err_str.restype = ctypes.c_char_p
+
+        # ===== Memory Extensions =====
+        lib.td_alloc_copy.argtypes = [c_td_p]
+        lib.td_alloc_copy.restype = c_td_p
+
+        lib.td_cow.argtypes = [c_td_p]
+        lib.td_cow.restype = c_td_p
+
+        lib.td_pool_init.argtypes = [ctypes.c_uint32]
+        lib.td_pool_init.restype = ctypes.c_int32  # td_err_t
+
+        lib.td_mem_stats.argtypes = [ctypes.c_void_p]
+        lib.td_mem_stats.restype = None
+
+        lib.td_heap_gc.argtypes = []
+        lib.td_heap_gc.restype = None
+
+        lib.td_heap_release_pages.argtypes = []
+        lib.td_heap_release_pages.restype = None
+
         # ===== Symbol serialization =====
         lib.td_sym_save.argtypes = [ctypes.c_char_p]
         lib.td_sym_save.restype = ctypes.c_int32  # td_err_t
@@ -510,6 +533,41 @@ class TeideLib:
     def read_parted(self, db_root, table_name):
         return self._lib.td_read_parted(db_root.encode('utf-8'),
                                        table_name.encode('utf-8'))
+
+    def err_str(self, code):
+        s = self._lib.td_err_str(code)
+        return s.decode('utf-8') if s else "unknown"
+
+    def alloc_copy(self, ptr):
+        return self._lib.td_alloc_copy(ptr)
+
+    def cow(self, ptr):
+        return self._lib.td_cow(ptr)
+
+    def pool_init(self, n_workers=0):
+        """Initialize thread pool. 0 = auto-detect CPU count."""
+        err = self._lib.td_pool_init(n_workers)
+        if err != 0:
+            raise RuntimeError(f"pool_init failed: {self.err_str(err)}")
+
+    def mem_stats(self):
+        """Return memory statistics as a dict."""
+        # td_mem_stats_t has 9 size_t fields
+        buf = (ctypes.c_size_t * 9)()
+        self._lib.td_mem_stats(ctypes.cast(buf, ctypes.c_void_p))
+        return {
+            'alloc_count': buf[0], 'free_count': buf[1],
+            'bytes_allocated': buf[2], 'peak_bytes': buf[3],
+            'slab_hits': buf[4], 'direct_count': buf[5],
+            'direct_bytes': buf[6], 'sys_current': buf[7],
+            'sys_peak': buf[8],
+        }
+
+    def heap_gc(self):
+        self._lib.td_heap_gc()
+
+    def heap_release_pages(self):
+        self._lib.td_heap_release_pages()
 
 
 # Type constants (mirror C defines)

@@ -182,7 +182,7 @@ git commit -m "fix: correct _td_graph_t layout, add missing type/opcode constant
 
 ---
 
-## Task 2: Error handling, memory system, and pool init signatures
+## Task 2: Error handling, memory system, and pool init signatures [DONE]
 
 **Files:**
 - Modify: `teide/__init__.py`

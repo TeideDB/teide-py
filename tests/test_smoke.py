@@ -47,3 +47,11 @@ def test_import_frame_constants():
     from teide import (TD_FRAME_ROWS, TD_FRAME_RANGE,
                        TD_BOUND_UNBOUNDED_PRECEDING, TD_BOUND_CURRENT_ROW,
                        TD_BOUND_UNBOUNDED_FOLLOWING)
+
+
+def test_teidelib_has_memory_methods():
+    """Verify TeideLib exposes memory management methods (signature check only)."""
+    from teide import TeideLib
+    for method in ['err_str', 'alloc_copy', 'cow', 'pool_init',
+                   'mem_stats', 'heap_gc', 'heap_release_pages']:
+        assert hasattr(TeideLib, method), f"TeideLib missing method: {method}"
