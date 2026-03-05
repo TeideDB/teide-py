@@ -43,6 +43,21 @@ c_graph_p = ctypes.c_void_p # td_graph_t*
 c_op_p = ctypes.c_void_p    # td_op_t*
 
 
+class _td_mem_stats_t(ctypes.Structure):
+    """Mirror of the C td_mem_stats_t struct."""
+    _fields_ = [
+        ('alloc_count', ctypes.c_size_t),
+        ('free_count', ctypes.c_size_t),
+        ('bytes_allocated', ctypes.c_size_t),
+        ('peak_bytes', ctypes.c_size_t),
+        ('slab_hits', ctypes.c_size_t),
+        ('direct_count', ctypes.c_size_t),
+        ('direct_bytes', ctypes.c_size_t),
+        ('sys_current', ctypes.c_size_t),
+        ('sys_peak', ctypes.c_size_t),
+    ]
+
+
 class _td_graph_t(ctypes.Structure):
     """Mirror of the C td_graph_t struct for direct field access."""
     _fields_ = [
@@ -319,7 +334,7 @@ class TeideLib:
         lib.td_pool_init.argtypes = [ctypes.c_uint32]
         lib.td_pool_init.restype = ctypes.c_int32  # td_err_t
 
-        lib.td_mem_stats.argtypes = [ctypes.c_void_p]
+        lib.td_mem_stats.argtypes = [ctypes.POINTER(_td_mem_stats_t)]
         lib.td_mem_stats.restype = None
 
         lib.td_heap_gc.argtypes = []
@@ -546,21 +561,22 @@ class TeideLib:
 
     def pool_init(self, n_workers=0):
         """Initialize thread pool. 0 = auto-detect CPU count."""
+        if not isinstance(n_workers, int) or n_workers < 0:
+            raise ValueError(f"n_workers must be a non-negative integer, got {n_workers!r}")
         err = self._lib.td_pool_init(n_workers)
         if err != 0:
             raise RuntimeError(f"pool_init failed: {self.err_str(err)}")
 
     def mem_stats(self):
         """Return memory statistics as a dict."""
-        # td_mem_stats_t has 9 size_t fields
-        buf = (ctypes.c_size_t * 9)()
-        self._lib.td_mem_stats(ctypes.cast(buf, ctypes.c_void_p))
+        stats = _td_mem_stats_t()
+        self._lib.td_mem_stats(ctypes.byref(stats))
         return {
-            'alloc_count': buf[0], 'free_count': buf[1],
-            'bytes_allocated': buf[2], 'peak_bytes': buf[3],
-            'slab_hits': buf[4], 'direct_count': buf[5],
-            'direct_bytes': buf[6], 'sys_current': buf[7],
-            'sys_peak': buf[8],
+            'alloc_count': stats.alloc_count, 'free_count': stats.free_count,
+            'bytes_allocated': stats.bytes_allocated, 'peak_bytes': stats.peak_bytes,
+            'slab_hits': stats.slab_hits, 'direct_count': stats.direct_count,
+            'direct_bytes': stats.direct_bytes, 'sys_current': stats.sys_current,
+            'sys_peak': stats.sys_peak,
         }
 
     def heap_gc(self):

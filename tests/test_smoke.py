@@ -50,8 +50,21 @@ def test_import_frame_constants():
 
 
 def test_teidelib_has_memory_methods():
-    """Verify TeideLib exposes memory management methods (signature check only)."""
+    """Verify TeideLib exposes memory management methods as callable."""
     from teide import TeideLib
     for method in ['err_str', 'alloc_copy', 'cow', 'pool_init',
                    'mem_stats', 'heap_gc', 'heap_release_pages']:
-        assert hasattr(TeideLib, method), f"TeideLib missing method: {method}"
+        attr = getattr(TeideLib, method, None)
+        assert attr is not None, f"TeideLib missing method: {method}"
+        assert callable(attr), f"TeideLib.{method} is not callable"
+
+
+def test_pool_init_rejects_negative():
+    """Verify pool_init validates n_workers is non-negative."""
+    from teide import TeideLib
+    import pytest
+    lib = object.__new__(TeideLib)  # create without __init__ (no C lib needed)
+    with pytest.raises(ValueError, match="non-negative"):
+        lib.pool_init(-1)
+    with pytest.raises(ValueError, match="non-negative"):
+        lib.pool_init(-100)
