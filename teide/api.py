@@ -39,11 +39,8 @@ Usage:
 
 import ctypes
 from teide import TeideLib, TD_I64, TD_F64, TD_I32, TD_BOOL, TD_SYM, TD_TABLE
-from teide import OP_SUM, OP_AVG, OP_MIN, OP_MAX, OP_COUNT, OP_FIRST, OP_LAST
+from teide import OP_SUM, OP_PROD, OP_AVG, OP_MIN, OP_MAX, OP_COUNT, OP_FIRST, OP_LAST
 from teide import _vectors
-
-# Opcode constants not in __init__
-OP_PROD = 51
 
 _DTYPE_NAMES = {
     TD_BOOL: "bool", TD_I32: "i32", TD_I64: "i64",
@@ -774,8 +771,8 @@ class Context:
         return Table(self._lib, ptr)
 
     def mem_stats(self):
-        """Return memory statistics (placeholder)."""
-        return {"note": "mem_stats requires td_mem_stats binding"}
+        """Return memory statistics."""
+        return self._lib.mem_stats()
 
     def kdb(self, host_port):
         """Connect to a kdb+ server, return KDBAdapter.
