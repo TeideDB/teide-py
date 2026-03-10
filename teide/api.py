@@ -724,10 +724,26 @@ def _emit_expr(lib, g, expr):
         raise ValueError(f"Unknown expression kind: {kind}")
 
 
+_active_context = None  # currently open Context, None if none
+
+
 class Context:
-    """Manages TeideLib lifecycle. Use as context manager."""
+    """Manages TeideLib lifecycle. Use as context manager.
+
+    Only one Context may be open at a time. Creating a nested Context
+    (while another is still open) raises RuntimeError immediately,
+    preventing a segfault from shared C arena state.
+    Sequential contexts are fine.
+    """
 
     def __init__(self, lib_path=None):
+        global _active_context
+        if _active_context is not None:
+            raise RuntimeError(
+                "Nested Context is not allowed. "
+                "Close the current Context before opening a new one."
+            )
+        _active_context = self
         self._lib = TeideLib(lib_path)
         self._lib.sym_init()
         self._lib.arena_init()
@@ -739,9 +755,11 @@ class Context:
         self.close()
 
     def close(self):
+        global _active_context
         self._lib.pool_destroy()   # stop worker threads first
         self._lib.sym_destroy()    # release interned strings (still in arena)
         self._lib.arena_destroy_all()  # unmap arena memory last
+        _active_context = None
 
     def read_csv(self, path):
         """Read a CSV file into a Table."""
