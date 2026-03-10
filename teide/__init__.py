@@ -152,6 +152,9 @@ class TeideLib:
         lib.td_release.argtypes = [c_td_p]
         lib.td_release.restype = None
 
+        lib.td_sel_from_pred.argtypes = [c_td_p]
+        lib.td_sel_from_pred.restype = c_td_p
+
         # ===== Symbol Table =====
         lib.td_sym_init.argtypes = []
         lib.td_sym_init.restype = None
@@ -470,14 +473,16 @@ class TeideLib:
         return self._lib.td_head(g, input_op, n)
 
     def graph_set_filter_mask(self, g, mask):
-        """Set filter_mask on graph for predicate pushdown in group-by.
+        """Set selection on graph for predicate pushdown in group-by.
 
-        The graph retains the mask and releases it in graph_free.
-        Caller should release their own reference after this call.
+        Converts TD_BOOL byte-per-row vector to TD_SEL bitmap (exec.c
+        checks g->selection->type == TD_SEL, not TD_BOOL).
+        The graph owns the TD_SEL object; caller should release their
+        own reference to the original bool vec after this call.
         """
-        self._lib.td_retain(mask)
+        sel = self._lib.td_sel_from_pred(mask)
         gs = _td_graph_t.from_address(g)
-        gs.selection = mask
+        gs.selection = sel
 
     def optimize(self, g, root):
         return self._lib.td_optimize(g, root)
